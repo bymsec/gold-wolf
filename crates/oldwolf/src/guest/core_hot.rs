@@ -158,6 +158,9 @@ struct Page {
     why: AtomicU8,
     /// Who wrote it last (`Cause` + 1), for the report.
     by: AtomicU8,
+    /// Which of its 4 KiB were read-only for somebody else when it moved
+    /// (`HOT_BESIDE_TEXTURES`), one bit each: not ours to open.
+    closed: AtomicU16,
     /// Its slot in VRAM + 1.
     slot: AtomicU32,
     /// The last period that read it.
@@ -497,6 +500,64 @@ fn protect(address: usize, to: u32) -> Option<u32> {
     (unsafe { VirtualProtect(address as *const _, PAGE, to, &mut was) } != 0).then_some(was)
 }
 
+/// Its parts of 4 KiB that are read-only, if all of them are plain memory of one
+/// view that can be read. All of them: the title has it so itself.
+fn closed_parts(start: usize) -> Option<u16> {
+    const PART: usize = 4096;
+    let (mut closed, mut at, mut whole) = (0u16, start, 0);
+    while at < start + PAGE {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query, whatever is there.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if got == 0 || info.State != MEM_COMMIT || (at != start && info.AllocationBase as usize != whole) {
+            return None;
+        }
+        whole = info.AllocationBase as usize;
+        let end = (info.BaseAddress as usize + info.RegionSize).min(start + PAGE);
+        match info.Protect {
+            PAGE_READWRITE => {}
+            PAGE_READONLY => (at..end).step_by(PART).for_each(|p| closed |= 1 << ((p - start) / PART)),
+            _ => return None,
+        }
+        at = end;
+    }
+    Some(closed)
+}
+
+/// Writable again, but for what was not when it moved.
+fn open_page(start: usize, page: &Page) {
+    let closed = page.closed.load(SeqCst);
+    if closed == 0 {
+        protect(start, PAGE_READWRITE);
+        return;
+    }
+    let mut at = 0;
+    while at < 16 {
+        let run = (!closed >> at).trailing_ones().min(16 - at);
+        if run == 0 {
+            at += 1;
+            continue;
+        }
+        let mut old = 0;
+        // SAFETY: as `protect`, a part of that page.
+        unsafe { VirtualProtect((start + at as usize * 4096) as *const _, run as usize * 4096, PAGE_READWRITE, &mut old) };
+        at += run;
+    }
+}
+
+/// `HOT_BESIDE_TEXTURES`, which needs to be told of what others open and close.
+pub(crate) fn beside_textures() -> bool {
+    crate::live::on(crate::live::Id::HotBesideTextures) && crate::live::on(crate::live::Id::HotVramTold)
+}
+
+/// It was on once: switched off, the pages it brought are still there for a
+/// moment, and have to hear of what a texture opens and closes.
+static BESIDE_ONCE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn beside_textures_once() -> bool {
+    BESIDE_ONCE.load(SeqCst)
+}
+
 fn gone(area: &Area) {
     area.ours.fetch_sub(1, SeqCst);
     OURS_ALL.fetch_sub(1, SeqCst);
@@ -577,7 +638,7 @@ fn leave_but(area: &'static Area, index: usize, cause: Cause, closed: std::ops::
         LEFT[cause as usize].fetch_add(1, Relaxed);
     }
     for (&(area, index), _) in pages.iter().zip(opens).filter(|(_, open)| *open) {
-        protect(area.start(index), PAGE_READWRITE);
+        open_page(area.start(index), &area.pages[index]);
         let was = area.pages[index]
             .state
             .fetch_update(SeqCst, SeqCst, |s| Some(if s & HOME != 0 { 0 } else { s & !OPENING }))
@@ -1611,6 +1672,8 @@ struct Worker {
     big_at: Instant,
     /// `HOT_VRAM_BIG` in the last round.
     pools: bool,
+    /// `HOT_BESIDE_TEXTURES` in the last round.
+    beside: bool,
     /// Pages said to be written by the card, and pages under a descriptor to
     /// write them, with their bytes at the last report.
     samples: [Vec<(u32, u64)>; 2],
@@ -1671,7 +1734,12 @@ fn step(gpu: &Arc<Gpu>) {
     }
     let started = *w.started.get_or_insert(now);
     // Off again: what came by it goes home, the others come back by themselves.
-    if std::mem::replace(&mut w.pools, pools_on()) && !w.pools {
+    let fewer = std::mem::replace(&mut w.pools, pools_on()) && !w.pools;
+    let was = std::mem::replace(&mut w.beside, beside_textures());
+    if w.beside {
+        BESIDE_ONCE.store(true, SeqCst);
+    }
+    if (was && !w.beside) || fewer {
         for moved in lock(&HOT).slots.iter().flatten() {
             moved.leave(Cause::Off);
         }
@@ -1726,6 +1794,7 @@ impl Worker {
             line_frame: now(),
             big_at: Instant::now(),
             pools: false,
+            beside: false,
             samples: Default::default(),
         })
     }
@@ -2426,7 +2495,7 @@ fn arm(ids: &[u32], now: u32) -> Vec<(Vec<Face>, Home)> {
         spans.get(next).is_some_and(|s| s.0 < start + PAGE as u64)
     };
     for part in ids.chunks(16) {
-        crate::guest::core_textures::settled(|is_clear| {
+        crate::guest::core_textures::settled_but(beside_textures() && beside_textures_once(), |is_clear| {
             let table = TABLE.read().unwrap_or_else(|p| p.into_inner());
             let Some(table) = table.as_ref() else { return };
             for &id in part {
@@ -2463,6 +2532,17 @@ fn arm(ids: &[u32], now: u32) -> Vec<(Vec<Face>, Home)> {
 
 fn arm_faces(faces: &[Face], home: &Home, now: u32, own: bool) -> Result<(), No> {
     let first = OURS | ARMED | GUARDING | if own { OWN | own::TRIAL } else { 0 };
+    // Before they are ours: who opens one reads it. Only this thread takes pages.
+    for face in faces {
+        if face.page().state.load(SeqCst) != 0 {
+            return Err(No::Written);
+        }
+        let closed = if own { 0 } else { closed_parts(face.start()).ok_or(No::Protection)? };
+        if closed != 0 && closed != u16::MAX && !beside_textures_once() {
+            return Err(No::Protection);
+        }
+        face.page().closed.store(closed, SeqCst);
+    }
     let free = |f: &&Face| f.page().state.compare_exchange(0, first, SeqCst, SeqCst).is_ok();
     let taken = faces.iter().take_while(free).count();
     for (i, face) in faces[..taken].iter().enumerate() {
@@ -2504,7 +2584,7 @@ fn arm_faces(faces: &[Face], home: &Home, now: u32, own: bool) -> Result<(), No>
             (s & LEAVING == 0).then_some(s & !ARMED | LEAVING)
         });
         if i < guarded && face.page().state.load(SeqCst) & KEPT == 0 {
-            protect(face.start(), PAGE_READWRITE);
+            open_page(face.start(), face.page());
         }
         if !own {
             face.page().state.fetch_and(!GUARDING, SeqCst);
@@ -2534,20 +2614,24 @@ fn arm_faces(faces: &[Face], home: &Home, now: u32, own: bool) -> Result<(), No>
 /// title has it read-only itself. `own`: no access, only from the first.
 fn guard(face: &Face, own: bool) -> bool {
     let start = face.start();
+    if !own {
+        // As it was a moment ago, or somebody came between.
+        return match closed_parts(start) {
+            now if now != Some(face.page().closed.load(SeqCst)) => false,
+            Some(u16::MAX) => {
+                face.page().state.fetch_or(KEPT, SeqCst);
+                true
+            }
+            _ => protect(start, PAGE_READONLY).is_some(),
+        };
+    }
     let mut info = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: a query, whatever is there.
     let got = unsafe { VirtualQuery(start as *const _, &mut info, size_of_val(&info)) };
     if got == 0 || info.State != MEM_COMMIT || info.BaseAddress as usize + info.RegionSize < start + PAGE {
         return false;
     }
-    if own {
-        return info.Protect == PAGE_READWRITE && protect(start, PAGE_NOACCESS).is_some();
-    }
-    if info.Protect == PAGE_READONLY {
-        face.page().state.fetch_or(KEPT, SeqCst);
-        return true;
-    }
-    info.Protect == PAGE_READWRITE && protect(start, PAGE_READONLY).is_some()
+    info.Protect == PAGE_READWRITE && protect(start, PAGE_NOACCESS).is_some()
 }
 
 #[cfg(test)]

@@ -229,6 +229,8 @@ pub(crate) enum Id {
     LongFrames,
     NewPagesBeside,
     HotRestGrows,
+    HotBesideTextures,
+    FogStepsTogether,
     SwapchainImages,
     ReadPagesBeside,
     DepthScratch,
@@ -290,7 +292,7 @@ pub(crate) enum Id {
     MemoryByRoom,
 }
 
-pub(crate) const COUNT: usize = 253;
+pub(crate) const COUNT: usize = 255;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -943,6 +945,10 @@ pub(crate) static DEFS: [Def; COUNT] = [
         "With CORE_NULL_PAGES, with or without CORE_ZERO_PAGES: a page that gets memory where no work can read anything yet is bound on a second queue of the card. A bind of the main queue stands behind all work before it, so the card runs dry at each one and then waits for it, 1 to 2.5 ms and 0.03 ms for each piece. Beside, it is made while the card still works, and only what comes after waits for it. Never on before its card test has passed (`gpu_binds_beside_under_load`). Off: they go with the other binds."),
     b(Id::HotRestGrows, "HOT_REST_GROWS", false,
         "With HOT_VRAM_REST: a page the processor fetched out of video memory rests twice as long each time it does so again, 2,048 to 20,000 frames. Each way in or out is a bind the card runs dry at. Off: it is taken again after 2,048 frames, however often that went wrong."),
+    b(Id::HotBesideTextures, "HOT_BESIDE_TEXTURES", false,
+        "With HOT_VRAM, HOT_VRAM_TOLD and WATCH_SHARED=2: a page in which a watched texture lies may be held in VRAM as well. A model keeps its textures and its geometry side by side, so the geometry of cars was read over PCIe, some 2,400 pages in a city. What a texture's watch has read-only stays so, and before it closes or opens pages the one in VRAM goes home. Off: such pages stay in system memory."),
+    b(Id::FogStepsTogether, "FOG_STEPS_TOGETHER", false,
+        "The title shades fog and lit air in 36 dispatches by class of tile, one behind the other without a barrier, each with its size from the card. On: all those sizes are checked at once in front, and the 36 overlap as on the console. Off: each is checked by itself and the card drains before it, four times some 2 ms for a few waves."),
     Def {
         id: Id::SwapchainImages,
         name: "SWAPCHAIN_IMAGES",

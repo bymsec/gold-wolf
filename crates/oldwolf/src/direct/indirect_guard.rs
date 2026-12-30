@@ -260,6 +260,30 @@ pub(in crate::direct) fn batch_indirect_guard() -> bool {
     on
 }
 
+/// The fog and lit air of a frame (`FOG_STEPS_TOGETHER`): one dispatch for each
+/// class of tile, in the title's order. It sets no barrier between them, their
+/// sizes are written by one pass before the first, and on the console they
+/// overlap. Each was some 2 ms by itself for a handful of waves.
+const FOG_STEPS: [&str; 36] = [
+    "6cf20ca01ac0fb8a", "ab58c9ad29b27e89", "a6eb39eb6bfe317b", "47c6d633b0ce222a",
+    "639bee96a6188398", "f9f8fe1ca6a7a59b", "2c82786ac14d6555", "d4f6feb2f24c3610",
+    "808822acaffd6701", "02c63cb10d07d389", "dd0d035e3bfe807b", "607894e4557fe42b",
+    "2f5e32bb318ea9da", "a12fa9d603951778", "d1fcdc5d2ef562ad", "67c7adf8860414ca",
+    "e973825fc2848474", "61603e68ad3112ff", "d1489debed1488f9", "77f4fa2b3e4b702e",
+    "013dd4c692a01da7", "3075cea79f6b6140", "c77cfa371e7021bd", "9d9a046b2be7a7c6",
+    "f22d0adbb6e39b2f", "8d456663f8c39395", "886655cc1fbc24c2", "c9d5b71a9a0052da",
+    "18600dca290ef6aa", "9306425d9a310e1f", "1ae36c49cfcd1399", "eb9fd0addd712491",
+    "12e2797002edac78", "ddac19d3b6600d40", "779ced9014cce556", "5fe725d5302be56c",
+];
+
+pub(in crate::direct) fn fog_step(name: &str) -> bool {
+    name.get(..16).is_some_and(|key| FOG_STEPS.contains(&key))
+}
+
+pub(in crate::direct) fn fog_together() -> bool {
+    crate::live::on(crate::live::Id::FogStepsTogether) && enabled()
+}
+
 /// Abstract summary of one command for barrier-free indirect-guard batching.
 #[derive(Clone, Debug)]
 pub(in crate::direct) enum GuardPlanOp {
@@ -2068,6 +2092,18 @@ mod batch_indirect_guard_tests {
         } else if std::env::var_os("OLDWOLF_BATCH_INDIRECT_GUARD").is_some_and(|v| v == "1") {
             assert!(batch_indirect_guard());
         }
+    }
+
+    #[test]
+    fn fog_steps_are_known_programs_and_nobody_elses() {
+        let table = crate::programs::table();
+        for step in FOG_STEPS {
+            assert!(fog_step(step) && fog_step(&format!("{step}0123456789abcdef")));
+            let key = u64::from_str_radix(step, 16).unwrap();
+            assert!(table.contains_key(&key), "{step} is no program of the title");
+        }
+        assert!(!fog_step("41686a940d532450") && !fog_step("6cf2") && !fog_step(""));
+        assert_eq!(std::collections::HashSet::from(FOG_STEPS).len(), FOG_STEPS.len());
     }
 
     #[test]
