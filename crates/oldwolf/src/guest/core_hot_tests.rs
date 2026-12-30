@@ -463,6 +463,184 @@ fn gpu_hot_pages_stress() -> Result<()> {
     Ok(())
 }
 
+/// `HOT_BESIDE_TEXTURES`: geometry and watched textures in the same pages, some
+/// with common 4 KiB, some over two pages, all written by the CPU and the host
+/// while the card reads. The card never reads an old byte, and a texture that
+/// says it is clean has the bytes of its last detile.
+#[test]
+fn gpu_hot_pages_beside_textures() -> Result<()> {
+    use crate::live;
+    const PART: usize = 4096;
+    const GROUP: usize = 4;
+    const PAGES: usize = 48;
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    // It changes how all watches of the process share their pages.
+    let _alone = core_textures::tests::ALONE.lock().unwrap_or_else(|p| p.into_inner());
+    FORCE.with(|f| f.set(true));
+    let gpu = Gpu::open()?;
+    ensure!(gpu.sparse_binding, "device has no sparse binding on the main queue");
+    let a = TestSection::new(PAGES * PAGE)?;
+    fill(&a, 77);
+    let base = a.title().as_ptr() as usize;
+    section_opened(a.handle, (PAGES * PAGE) as u64, true);
+    reserved(base, PAGES * PAGE);
+    view_mapped(base, PAGES * PAGE, a.handle, 0);
+    let (buffer, _) = resolve(&gpu, base as u64, (PAGES * PAGE) as u64).context("resolve")?;
+    let card = Card::new(&gpu, GROUP * PAGE)?;
+    for (id, value) in [(live::Id::HotVramTold, 1), (live::Id::WatchShared, 2), (live::Id::HotBesideTextures, 1), (live::Id::ArmAside, 1)] {
+        live::set_for_test(id, value);
+    }
+    // In 4 KiB from the group's start: page 0 has none, page 1 one inside, page
+    // 2 two with a common part, and one lies over pages 2 and 3.
+    const PLACES: [std::ops::Range<usize>; 5] = [19..23, 34..38, 37..41, 44..52, 60..62];
+    struct Texture {
+        at: std::ops::Range<usize>,
+        watch: Arc<core_textures::Watch>,
+        bytes: Vec<u8>,
+    }
+    // SAFETY: a mapped range nobody writes while its group is locked.
+    let now_there = |at: &std::ops::Range<usize>| unsafe { std::slice::from_raw_parts((base + at.start) as *const u8, at.len()) };
+    let make = |group: usize, i: usize| -> Result<Texture> {
+        let start = group * GROUP * PAGE;
+        let at = start + PLACES[i].start * PART..start + PLACES[i].end * PART;
+        let watch = core_textures::watch((base + at.start) as u64, at.len() as u64).context("no watch")?;
+        Ok(Texture { at, watch, bytes: Vec::new() })
+    };
+    let groups: Vec<Mutex<Vec<Texture>>> = (0..PAGES / GROUP)
+        .map(|g| Ok(Mutex::new((0..PLACES.len()).map(|i| make(g, i)).collect::<Result<_>>()?)))
+        .collect::<Result<_>>()?;
+    let next = |state: &mut u64| {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state as usize
+    };
+    on(1000);
+    let done = AtomicBool::new(false);
+    let (moves, bad_cpu, bad_card) = (MOVES.load(SeqCst), UNSEEN_CPU.load(SeqCst), UNSEEN_CARD.load(SeqCst));
+    let result = std::thread::scope(|scope| -> Result<[usize; 4]> {
+        scope.spawn(|| {
+            while !done.load(SeqCst) {
+                step(&gpu);
+                std::thread::yield_now();
+            }
+        });
+        for thread in 0..3u64 {
+            let (groups, done, next) = (&groups, &done, &next);
+            scope.spawn(move || {
+                let mut random = 0xB0B + thread * 7717;
+                while !done.load(SeqCst) {
+                    // Most groups are left alone long enough to move.
+                    let g = if next(&mut random) % 8 != 0 { next(&mut random) % 3 } else { next(&mut random) % groups.len() };
+                    let (at, byte) = (next(&mut random) % (GROUP * PAGE), next(&mut random) as u8);
+                    let held = lock(&groups[g]);
+                    let address = base + g * GROUP * PAGE + at;
+                    let told = next(&mut random) % 3 == 0;
+                    if told {
+                        core_textures::host_write(address, 1, Some(true));
+                    }
+                    // SAFETY: inside the section, whose writers hold the lock.
+                    unsafe { (address as *mut u8).write_volatile(byte) };
+                    if told {
+                        core_textures::host_write(address, 1, Some(false));
+                    }
+                    drop(held);
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            });
+        }
+        let check = || -> Result<[usize; 4]> {
+            let mut random = 0x51_7CC1;
+            let (mut reads, mut mixed, mut detiles, mut clean) = (0, 0, 0, 0);
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(15) {
+                read_pages(base, 0..PAGES);
+                let g = next(&mut random) % groups.len();
+                let mut held = lock(&groups[g]);
+                if next(&mut random) % 3 == 0 {
+                    // A texture goes and another one comes.
+                    let i = next(&mut random) % PLACES.len();
+                    held.retain(|t| t.at.start != (g * GROUP * 16 + PLACES[i].start) * PART);
+                    held.push(make(g, i)?);
+                }
+                for texture in held.iter_mut() {
+                    if texture.watch.dirty() {
+                        // Its new bytes are what the card reads from now on.
+                        if next(&mut random) % 2 == 0 {
+                            texture.watch.detiled();
+                        } else {
+                            texture.watch.detiled_aside();
+                            core_textures::wait_armed();
+                        }
+                        texture.bytes.clear();
+                        detiles += 1;
+                    }
+                }
+                // Off for a moment now and then: what is still there hears on.
+                live::set_for_test(live::Id::HotBesideTextures, i64::from(reads % 4096 >= 64));
+                let area = area_at(base).context("no area")?;
+                for p in g * GROUP..(g + 1) * GROUP {
+                    let page = &area.pages[(base + p * PAGE - area.base) / PAGE];
+                    let closed = page.closed.load(SeqCst);
+                    mixed += usize::from(page.state.load(SeqCst) & (BOUND | ARMED) == BOUND | ARMED && closed != 0 && closed != u16::MAX);
+                }
+                let list: Vec<usize> = (g * GROUP..(g + 1) * GROUP).collect();
+                let got = card.read(&buffer, &list)?;
+                let from = g * GROUP * PAGE;
+                ensure!(got[..] == *now_there(&(from..from + GROUP * PAGE)), "group {g} is stale after {reads} reads");
+                for texture in held.iter_mut() {
+                    let bytes = &got[texture.at.start - from..texture.at.end - from];
+                    if texture.bytes.is_empty() {
+                        texture.bytes = bytes.to_vec();
+                    } else if !texture.watch.dirty() {
+                        clean += 1;
+                        ensure!(texture.bytes == bytes, "a store into the texture at {:?} of group {g} was seen by nobody", texture.at);
+                    }
+                }
+                reads += 1;
+                drop(held);
+                next_frame();
+            }
+            Ok([reads, mixed, detiles, clean])
+        };
+        let result = check();
+        done.store(true, SeqCst);
+        result
+    });
+    let [reads, mixed, detiles, clean] = result?;
+    eprintln!(
+        "hot beside textures | reads={reads} of pages with both in vram={mixed} detiles={detiles} found_clean={clean} moves={} bound={} waited_for_one_going={} refused={REFUSED:?}",
+        MOVES.load(SeqCst) - moves, bound(), core_textures::WAITED_GOING.load(SeqCst),
+    );
+    assert!(mixed > 200, "pages with both were hardly ever in VRAM");
+    assert!(detiles > 100 && clean > 1000);
+    assert_eq!((UNSEEN_CPU.load(SeqCst), UNSEEN_CARD.load(SeqCst)), (bad_cpu, bad_card), "writes nobody told of");
+
+    // Off again: they go home by themselves.
+    live::set_for_test(live::Id::HotBesideTextures, 0);
+    for _ in 0..6 {
+        step(&gpu);
+        card.read(&buffer, &[0])?;
+    }
+    assert_eq!(OURS_ALL.load(SeqCst), 0);
+    drop(groups);
+    assert!((0..PAGES).all(|p| is_writable(base + p * PAGE)), "pages stay read-only");
+    TEST_SWITCH.store(1, SeqCst);
+    step(&gpu);
+    for id in [live::Id::HotVramTold, live::Id::WatchShared, live::Id::ArmAside] {
+        live::set_for_test(id, 0);
+    }
+    view_unmapping(base, PAGES * PAGE);
+    freeing(base, 0);
+    super::super::flush_binds(&gpu);
+    clear(&gpu);
+    card.close();
+    drop(buffer);
+    clear_test_device_caches();
+    FORCE.with(|f| f.set(false));
+    Ok(())
+}
+
 /// The watch over copied bytes has a page read-only when it moves, and opens
 /// it itself at the first write; or it closes one that has moved. Told
 /// (`HOT_VRAM_TOLD`), the page goes home first, both ways round. Needs

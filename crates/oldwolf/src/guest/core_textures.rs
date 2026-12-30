@@ -256,12 +256,39 @@ fn still_armed(watch: &Weak<Watch>) -> bool {
 /// Whether an armed watch over this address is on its way out: it is found no
 /// more, and its pages are open in a moment.
 fn going(address: u64) -> bool {
+    going_in(address, address + 1)
+}
+
+fn going_in(start: u64, end: u64) -> bool {
     let mut hit = false;
     let reach = (!crate::live::on(crate::live::Id::WatchByLength)).then(|| LONGEST.load(Relaxed));
-    WATCHES.read().unwrap_or_else(|e| e.into_inner()).near(0, address, address + 1, reach, |_, weak| {
+    WATCHES.read().unwrap_or_else(|e| e.into_inner()).near(0, start, end, reach, |_, weak| {
         hit |= weak.strong_count() == 0 && still_armed(weak);
     });
     hit
+}
+
+/// Times [`once_gone`] had to wait.
+pub(crate) static WAITED_GOING: AtomicU64 = AtomicU64::new(0);
+
+/// `may` again while it says no and a watch over these pages is on its way out:
+/// whoever looked at it last lets it go on a thread of its own, and its pages
+/// are read-only for nobody until then. Not for long, whatever holds it up.
+fn once_gone<E>(start: u64, end: u64, may: impl Fn() -> Result<(), E>) -> Result<(), E> {
+    let mut said = may();
+    if said.is_err() && going_in(start, end) {
+        WAITED_GOING.fetch_add(1, Relaxed);
+        let began = std::time::Instant::now();
+        while said.is_err() && began.elapsed().as_millis() < 5 {
+            let still = going_in(start, end);
+            std::thread::yield_now();
+            said = may();
+            if !still {
+                break;
+            }
+        }
+    }
+    said
 }
 
 /// A store faulted and no watch was found over it. Whether there was one a
@@ -320,6 +347,10 @@ fn twin(start: u64, end: u64) -> bool {
 /// `WATCHED[why]` (`1` = read-only for another watch, `2` = not readable,
 /// `3` = read-only for unknown reason) without repeating `VirtualQuery` walks.
 fn may_arm_fast(start: u64, end: u64) -> Result<(), usize> {
+    once_gone(start, end, || may_arm_fast_now(start, end))
+}
+
+fn may_arm_fast_now(start: u64, end: u64) -> Result<(), usize> {
     let Some(ro) = page_look::scan_rw_or_ro(start, end) else {
         return Err(2);
     };
@@ -351,6 +382,10 @@ fn may_arm_fast(start: u64, end: u64) -> Result<(), usize> {
 
 /// Whether a watch may turn these pages read-only and back.
 fn may_arm(start: u64, end: u64) -> bool {
+    once_gone(start, end, || if may_arm_now(start, end) { Ok(()) } else { Err(()) }).is_ok()
+}
+
+fn may_arm_now(start: u64, end: u64) -> bool {
     if all_read_write(start, end) {
         return true;
     }
@@ -628,15 +663,34 @@ fn over(start: u64, end: u64, mut each: impl FnMut(&Arc<Watch>)) {
 /// Runs `f` while no host write can begin or end; it is told which ranges no
 /// host write is in and no watch lies over.
 pub(super) fn settled<R>(f: impl FnOnce(&dyn Fn(u64, u64) -> bool) -> R) -> R {
+    settled_but(false, f)
+}
+
+/// As [`settled`]. `beside`: a watch may lie there as well, unless its pages
+/// are about to go read-only; and none closes or opens any before `f` is done.
+pub(super) fn settled_but<R>(beside: bool, f: impl FnOnce(&dyn Fn(u64, u64) -> bool) -> R) -> R {
     install();
+    let beside = beside && common();
+    // The last one of a watch comes for `PAGES` when it goes: behind them.
+    let keep = std::cell::RefCell::new(Vec::new());
     let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    f(&|start, end| {
+    let pages = beside.then(|| PAGES.lock().unwrap_or_else(|e| e.into_inner()));
+    let result = f(&|start, end| {
         let mut clear = !active.iter().any(|&(a, b)| a < end && start < b);
         if clear {
-            over(start, end, |_| clear = false);
+            over(start, end, |watch| {
+                let soon = !watch.quiet && !watch.armed.load(Acquire) && !watch.dirty();
+                clear &= beside && !soon;
+                if beside {
+                    keep.borrow_mut().push(watch.clone());
+                }
+            });
         }
         clear
-    })
+    });
+    drop(pages);
+    drop(active);
+    result
 }
 
 pub(crate) fn overlaps_watch(address: u64, size: u64) -> bool {
@@ -692,6 +746,9 @@ impl Watch {
     fn mark(&self) {
         self.writes.fetch_add(1, AcqRel);
         let _gate = self.gate();
+        if self.armed.load(Acquire) {
+            self.tell_hot();
+        }
         if common() {
             // Not from inside of `over`, which this looks up again.
             let mut keep = Vec::new();
@@ -705,9 +762,20 @@ impl Watch {
         }
     }
 
+    /// Pages in VRAM may hold a part of it (`HOT_BESIDE_TEXTURES`): they go home
+    /// before its own pages are closed or opened, for what they open again when
+    /// they leave is what was open when they moved.
+    fn tell_hot(&self) {
+        use super::core_memory::hot;
+        if hot::beside_textures_once() {
+            hot::shared(self.start, self.end, hot::Cause::Texture);
+        }
+    }
+
     /// Armed, and its pages read-only. If they will not take that it is not.
     /// With its gate held.
     fn close(&self) -> bool {
+        self.tell_hot();
         let mut keep = Vec::new();
         let pages = common().then(|| PAGES.lock().unwrap_or_else(|e| e.into_inner()));
         self.armed.store(true, Release);
@@ -737,6 +805,7 @@ impl Watch {
             return;
         }
         if self.released.load(Acquire) {
+            self.tell_hot();
             // Remapped or re-protected since: ours again only if all
             // read-write (one query per such detile, not per frame).
             let armable = if crate::live::on(crate::live::Id::FastCoreWatch) {
@@ -874,6 +943,7 @@ impl Drop for Watch {
             if !self.armed.load(Acquire) {
                 return;
             }
+            self.tell_hot();
             let mut keep = Vec::new();
             let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
             let open = open_own(self.start, self.end, &mut keep);
@@ -1123,6 +1193,7 @@ unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         opened_here(watch.start, watch.end);
     });
     if ours && common {
+        found.iter().for_each(|watch| watch.tell_hot());
         let mut keep = Vec::new();
         let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         found.iter().for_each(|watch| watch.armed.store(false, Release));
@@ -1150,12 +1221,12 @@ pub(crate) fn stats() -> (u64, u64, u64, f64, u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
 
-    /// For tests that count faults, or cause some.
-    static ALONE: Mutex<()> = Mutex::new(());
+    /// For tests that count faults, or cause some, or change how watches share.
+    pub(in crate::guest) static ALONE: Mutex<()> = Mutex::new(());
 
     /// Watch logic only (no GPU): first detile arms, a CPU store faults once
     /// and marks, a host write marks and opens, an active host write keeps
