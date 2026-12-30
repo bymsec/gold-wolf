@@ -761,6 +761,8 @@ pub(crate) static META: [Meta; live::COUNT] = [
         "What the processor keeps fetching back stays out longer.", "Off: tried again after 2,048 frames each time."),
     m(Id::HotBesideTextures, "Geometry in VRAM: by textures", G_BATCH,
         "Pages that hold a texture and geometry move into VRAM too.", "Off: cars are read over PCIe."),
+    m(Id::FogStepsTogether, "Fog steps side by side", G_BATCH,
+        "The 36 fog dispatches of a frame overlap on the card.", "Off: the card drains before each."),
     m(Id::SwapchainImages, "Pictures of the window", G_BATCH,
         "3: the next picture need not wait for the one on the screen.", "0: two."),
     m(Id::ReadPagesBeside, "Pages in use go beside", G_BATCH,

@@ -1918,8 +1918,9 @@ impl Body<'_> {
 
         let mut pass: Vec<&graphics::native::NativeDraw> = Vec::new();
         let batch_guard = indirect_guard::batch_indirect_guard() && indirect_guard::enabled();
+        let fog_together = indirect_guard::fog_together();
         recording.compute_bind_reuse = crate::live::on(crate::live::Id::ComputeBindReuse);
-        let mut preguarded: std::collections::VecDeque<(usize, super::super::indirect::Inputs, Arc<Buffer>, u64)> =
+        let mut preguarded: std::collections::VecDeque<(usize, super::super::indirect::Inputs, Arc<Buffer>, u64, bool)> =
             std::collections::VecDeque::new();
         let mut preguard_until: usize = 0;
         let mut intra_barrier_at: Option<usize> = None;
@@ -2200,7 +2201,9 @@ impl Body<'_> {
                         self.mark(d, world_profile::OpKind::Compute, "qualified dispatch", 1);
                     }
                     Command::NativeDispatch(dispatch) => {
-                        let pre = if batch_guard {
+                        let fog = |d: &crate::direct::pipeline::NativeDispatch| fog_together && indirect_guard::fog_step(d.shader_name());
+                        let is_fog = fog(dispatch);
+                        let pre = if batch_guard || is_fog {
                             if intra_barrier_at == Some(index) {
                                 intra_barrier_at = None;
                                 barrier(
@@ -2228,10 +2231,12 @@ impl Body<'_> {
                                         });
                                         continue;
                                     }
-                                    // Only repeats of this one shader overlap.
+                                    // Only repeats of this one shader overlap, and the steps of the fog.
                                     let nd = match next_cmd {
                                         Command::NativeDispatch(nd)
-                                            if offset == 0 || nd.shader_name() == dispatch.shader_name() => nd,
+                                            if offset == 0
+                                                || (batch_guard && nd.shader_name() == dispatch.shader_name())
+                                                || (is_fog && fog(nd)) => nd,
                                         _ => {
                                             ops.push(indirect_guard::GuardPlanOp::BarrierOrOther);
                                             break;
@@ -2241,7 +2246,7 @@ impl Body<'_> {
                                     if nd.may_write_shader_memory() {
                                         nd.writable_root_ranges(&mut write_ranges);
                                     }
-                                    let can_batch = nd.can_batch_indirect_guard(self.profile.as_ref());
+                                    let can_batch = nd.can_batch_indirect_guard(self.profile.as_ref(), is_fog);
                                     let indirect_arg = if can_batch {
                                         nd.single_indirect_batch().map(|b| {
                                             let start = b.arguments.guest_address().map_or(0, |a| a.saturating_add(b.offset));
@@ -2279,7 +2284,7 @@ impl Body<'_> {
                                         let copy_id = inputs.arguments.backing.copy_id;
                                         let guest = crate::copy_backing::cpu_address(copy_id)
                                             .and_then(|at| at.checked_add(inputs.arguments.offset));
-                                        resolved.push((ci, inputs, src_addr, guest, copy_id, batch.offset, nd.shader_name(), nd.use_pack64()));
+                                        resolved.push((ci, inputs, src_addr, guest, copy_id, batch.offset, nd.shader_name(), nd.pack64_now()));
                                     }
                                     recording.copies.set_command(Some(index));
                                     if !resolved.is_empty() {
@@ -2299,19 +2304,20 @@ impl Body<'_> {
                                             "indirect guard batch",
                                             items.len() as u32,
                                         );
-                                        for (slot, (ci, inputs, _, _, _, _, _, _)) in resolved.into_iter().enumerate() {
+                                        for (slot, (ci, inputs, _, _, _, _, _, halved)) in resolved.into_iter().enumerate() {
                                             preguarded.push_back((
                                                 ci,
                                                 inputs,
                                                 staging.clone(),
                                                 base_off + (slot as u64) * 16,
+                                                halved,
                                             ));
                                         }
                                     }
                                 }
                             }
                             if preguarded.front().is_some_and(|e| e.0 == index) {
-                                preguarded.pop_front().map(|(_, inputs, staging, off)| (inputs, staging, off))
+                                preguarded.pop_front().map(|(_, inputs, staging, off, halved)| (inputs, staging, off, halved))
                             } else {
                                 None
                             }
