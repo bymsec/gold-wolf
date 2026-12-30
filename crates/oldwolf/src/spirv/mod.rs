@@ -20,6 +20,9 @@ mod cpu_vm;
 #[cfg(test)]
 #[path = "../taa_tile_tests.rs"]
 mod taa_tile_tests;
+#[cfg(test)]
+#[path = "../edge_loops.rs"]
+mod edge_loops;
 // owstamp:skip-end owstamp:skip-v2-end
 pub mod words;
 pub(crate) mod validation;
