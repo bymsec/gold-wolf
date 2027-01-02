@@ -1169,9 +1169,14 @@ fn let_go(start: u64, end: u64) {
     let common = common();
     for watch in &found {
         let _gate = watch.gate();
+        watch.released.store(true, Release);
+        // As wherever pages are opened: one the card has in its own memory goes
+        // home first, or nobody hears of what is written into it from here on.
+        if watch.armed.load(Acquire) {
+            watch.tell_hot();
+        }
         let mut keep = Vec::new();
         let pages = common.then(|| PAGES.lock().unwrap_or_else(|e| e.into_inner()));
-        watch.released.store(true, Release);
         if !watch.armed.swap(false, AcqRel) {
             continue;
         }
