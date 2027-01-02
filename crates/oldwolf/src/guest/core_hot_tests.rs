@@ -641,6 +641,90 @@ fn gpu_hot_pages_beside_textures() -> Result<()> {
     Ok(())
 }
 
+/// The title takes a part of a texture's memory away (`unmanaged`), and the rest
+/// of it opens. What lies beside that on a page in VRAM is still the title's to
+/// write: the page has to hear of it first, or the card reads the old bytes.
+#[test]
+fn gpu_hot_pages_hear_when_a_texture_loses_memory() -> Result<()> {
+    use crate::live;
+    const PART: usize = 4096;
+    const PAGES: usize = 8;
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _alone = core_textures::tests::ALONE.lock().unwrap_or_else(|p| p.into_inner());
+    FORCE.with(|f| f.set(true));
+    let gpu = Gpu::open()?;
+    ensure!(gpu.sparse_binding, "device has no sparse binding on the main queue");
+    let a = TestSection::new(PAGES * PAGE)?;
+    fill(&a, 77);
+    let base = a.title().as_ptr() as usize;
+    section_opened(a.handle, (PAGES * PAGE) as u64, true);
+    reserved(base, PAGES * PAGE);
+    view_mapped(base, PAGES * PAGE, a.handle, 0);
+    let (buffer, _) = resolve(&gpu, base as u64, (PAGES * PAGE) as u64).context("resolve")?;
+    let card = Card::new(&gpu, PAGE)?;
+    for (id, value) in [(live::Id::HotVramTold, 1), (live::Id::WatchShared, 2), (live::Id::HotBesideTextures, 1), (live::Id::ArmAside, 1)] {
+        live::set_for_test(id, value);
+    }
+    // Four parts at the end of page 2 and four at the start of page 3.
+    let page = base + 2 * PAGE;
+    let at = base + 44 * PART;
+    let watch = core_textures::watch(at as u64, (8 * PART) as u64).context("no watch")?;
+    watch.detiled();
+    core_textures::wait_armed();
+    on(1000);
+    let mut frames = 0;
+    while !is_bound(page) && frames < 4000 {
+        read_pages(base, 0..PAGES);
+        step(&gpu);
+        card.read(&buffer, &[2])?;
+        next_frame();
+        frames += 1;
+    }
+    ensure!(is_bound(page), "the page with a part of the texture never moved");
+    ensure!(!watch.dirty(), "nobody wrote yet");
+    let unseen = UNSEEN_CPU.load(SeqCst);
+    core_textures::unmanaged(base + 3 * PAGE, PAGE);
+    // SAFETY: the test's own memory, in the rest of the texture.
+    unsafe {
+        let byte = (at + 100) as *mut u8;
+        byte.write_volatile(!byte.read_volatile());
+    }
+    // At once: the check that goes round all pages would find it in the end.
+    let got = card.read(&buffer, &[2])?;
+    // SAFETY: as above, nobody writes now.
+    let there = unsafe { std::slice::from_raw_parts(page as *const u8, PAGE) };
+    let old = got.iter().zip(there).filter(|(card, now)| card != now).count();
+    let was_bound = is_bound(page);
+    for _ in 0..8 {
+        step(&gpu);
+        card.read(&buffer, &[2])?;
+        next_frame();
+    }
+    let unseen = UNSEEN_CPU.load(SeqCst) - unseen;
+
+    drop(watch);
+    live::set_for_test(live::Id::HotBesideTextures, 0);
+    TEST_SWITCH.store(1, SeqCst);
+    for _ in 0..6 {
+        step(&gpu);
+        card.read(&buffer, &[0])?;
+    }
+    for id in [live::Id::HotVramTold, live::Id::WatchShared, live::Id::ArmAside] {
+        live::set_for_test(id, 0);
+    }
+    view_unmapping(base, PAGES * PAGE);
+    freeing(base, 0);
+    super::super::flush_binds(&gpu);
+    clear(&gpu);
+    card.close();
+    drop(buffer);
+    clear_test_device_caches();
+    FORCE.with(|f| f.set(false));
+    ensure!(old == 0, "the card reads {old} old bytes (page in VRAM after {frames} frames, still there: {was_bound}, writes the check found: {unseen})");
+    ensure!(unseen == 0, "{unseen} writes nobody told of");
+    Ok(())
+}
+
 /// The watch over copied bytes has a page read-only when it moves, and opens
 /// it itself at the first write; or it closes one that has moved. Told
 /// (`HOT_VRAM_TOLD`), the page goes home first, both ways round. Needs
